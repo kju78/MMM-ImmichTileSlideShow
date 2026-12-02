@@ -287,11 +287,11 @@ Module.register("MMM-ImmichTileSlideShow", {
             if (this._nextImageIndex > posterIndex) this._nextImageIndex -= 1;
             this._nextImageIndex %= this._imagePool.length;
           }
-          this._videoPool.push(m);
+          this._addToPool(this._videoPool, m, this._nextVideoIndex, payload.shuffle);
         } else {
           this.images.push(m);
-          if (k === 'video') this._videoPool.push(m);
-          else this._imagePool.push(m);
+          if (k === 'video') this._addToPool(this._videoPool, m, this._nextVideoIndex, payload.shuffle);
+          else this._addToPool(this._imagePool, m, this._nextImageIndex, payload.shuffle);
         }
       }
       this._setDebugText(`media: ${this._imagePool.length} img, ${this._videoPool.length} vid`);
@@ -866,15 +866,24 @@ Module.register("MMM-ImmichTileSlideShow", {
     const pool = this._imagePool;
     if (!pool || pool.length < 4) return media;
 
-    // _nextImage() already advanced past `media`; scan a short window ahead for
-    // a better-shaped photo and consume that one instead. Bounded so rotation
-    // still walks the whole album rather than replaying the same few photos.
-    const WINDOW = Math.min(12, pool.length);
+    // _nextImage() already consumed `media` at `cur` and advanced past it. Scan
+    // a short window ahead for a better-shaped photo and swap it into `cur`;
+    // `media` moves into the vacated spot and is shown later in this pass.
+    // Swapping (rather than jumping the cursor past the window) keeps the walk
+    // a permutation of the pool, so every photo is shown once per pass.
+    // Jumping dropped the skipped photos for the whole pass and, because the
+    // pool order is fixed, kept dropping the same ones (mostly portraits in
+    // landscape slots) pass after pass.
+    const cur = (this._nextImageIndex - 1 + pool.length) % pool.length;
+    if (pool[cur] !== media) return media;
+    // Don't scan past the end of the pass: wrapping would defer `media` into
+    // the next pass and pull an already-shown photo forward.
+    const WINDOW = Math.min(12, pool.length - 1 - cur);
     let bestIdx = -1;
     let bestCost = this._ratioCost(media, target);
     if (bestCost === null) bestCost = Infinity;
-    for (let k = 0; k < WINDOW; k++) {
-      const idx = (this._nextImageIndex + k) % pool.length;
+    for (let k = 1; k <= WINDOW; k++) {
+      const idx = cur + k;
       const cost = this._ratioCost(pool[idx], target);
       if (cost !== null && cost < bestCost) {
         bestCost = cost;
@@ -882,8 +891,10 @@ Module.register("MMM-ImmichTileSlideShow", {
       }
     }
     if (bestIdx < 0) return media;
-    this._nextImageIndex = (bestIdx + 1) % pool.length;
-    return pool[bestIdx];
+    const best = pool[bestIdx];
+    pool[bestIdx] = media;
+    pool[cur] = best;
+    return best;
   },
 
   /**
@@ -910,6 +921,25 @@ Module.register("MMM-ImmichTileSlideShow", {
     const src = (media.kind === 'video' && media.posterSrc) ? media.posterSrc : media.src;
     if (src && this._sizeCache && this._sizeCache.has(src)) return this._sizeCache.get(src) || 0;
     return 0;
+  },
+
+  /**
+   * Add one media item to a rotation pool. With `shuffle`, drop it at a random
+   * position among the items the cursor hasn't reached yet (inside-out
+   * Fisher-Yates), so a progressively loaded album stays uniformly random
+   * instead of showing page 1 (the newest assets) in full before anything older.
+   * @param {TileImage[]} pool
+   * @param {TileImage} item
+   * @param {number} cursor index of the next item rotation will show
+   * @param {boolean} shuffle
+   */
+  _addToPool(pool, item, cursor, shuffle) {
+    pool.push(item);
+    if (!shuffle) return;
+    const start = Math.min(Math.max(0, cursor || 0), pool.length - 1);
+    const j = start + Math.floor(Math.random() * (pool.length - start));
+    const last = pool.length - 1;
+    [pool[j], pool[last]] = [pool[last], pool[j]];
   },
 
   _splitMedia() {
@@ -1089,72 +1119,86 @@ Module.register("MMM-ImmichTileSlideShow", {
     }
 
     if (image.kind === 'video' && this.cfg.videos.enabled) {
-      if (!vidEl) {
-        vidEl = document.createElement('video');
-        vidEl.className = 'immich-tile-video';
-        vidEl.muted = !!this.cfg.videos.muted;
-        vidEl.loop = !!this.cfg.videos.loop;
-        vidEl.playsInline = true;
-        vidEl.autoplay = false;
-        vidEl.preload = String(this.cfg.videos.preload || 'metadata');
-        const videoElement = vidEl;
-        const releaseVideo = () => {
-          const wasActive = this._activeVideos.delete(videoElement);
-          if (wasActive && this.cfg.videos.playbackMode === 'hls') {
-            this._disposeHlsPlayer(videoElement);
-            this._startNextHlsVideo();
-          }
-        };
-        vidEl.addEventListener('ended', releaseVideo);
-        vidEl.addEventListener('pause', releaseVideo);
-        vidEl.addEventListener('error', () => {
-          const wasActive = this._activeVideos.delete(videoElement);
-          videoElement.style.display = 'none';
-          const mediaError = videoElement.error;
-          const detail = mediaError
-            ? `MediaError ${mediaError.code}${mediaError.message ? `: ${mediaError.message}` : ''}`
-            : 'unknown MediaError';
-          this.log('video playback failed:', videoElement.currentSrc || videoElement.src, detail);
-          if (this.cfg.videos.playbackMode === 'hls') {
-            if (this._pendingHlsVideos) this._pendingHlsVideos.delete(videoElement);
-            this._disposeHlsPlayer(videoElement);
-            if (wasActive) this._startNextHlsVideo();
-          }
-        });
-        // place into media container
-        const media = tile.querySelector('.immich-tile-media') || tile;
-        media.appendChild(vidEl);
-      }
-      // set sources/poster
-      if (image.posterSrc) vidEl.poster = image.posterSrc;
-      else vidEl.removeAttribute('poster');
-      const hlsState = this._hlsPlayers && this._hlsPlayers.get(vidEl);
-      const pendingHlsImage = this._pendingHlsVideos && this._pendingHlsVideos.get(vidEl);
-      const currentSource = hlsState
-        ? hlsState.source
-        : pendingHlsImage
-          ? pendingHlsImage.src
-          : vidEl.getAttribute('src');
-      if (currentSource !== image.src) {
-        if (this._pendingHlsVideos) this._pendingHlsVideos.delete(vidEl);
-        this._activeVideos.delete(vidEl);
-        this._disposeHlsPlayer(vidEl);
-        if (!vidEl.paused) vidEl.pause();
-        vidEl.style.display = '';
-        if (this.cfg.videos.playbackMode === 'hls') {
-          if (vidEl.hasAttribute && vidEl.hasAttribute('src')) {
+      imgEl.style.backgroundImage = image.posterSrc ? `url('${image.posterSrc}')` : '';
+      const maxConcurrent = Math.max(0, Number(this.cfg.videos.maxConcurrent) || 0);
+      const canLoadPlayback = this.cfg.videos.playbackMode === 'hls' ||
+        (this.cfg.videos.autoplay &&
+          (this._activeVideos.has(vidEl) || this._activeVideos.size < maxConcurrent));
+      if (!canLoadPlayback) {
+        if (vidEl) {
+          this._activeVideos.delete(vidEl);
+          this._disposeHlsPlayer(vidEl);
+          try {
+            vidEl.pause();
             vidEl.removeAttribute('src');
             vidEl.load();
-          }
-          this._queueHlsVideo(vidEl, image);
-        } else {
-          vidEl.src = image.src;
+          } catch (e) {}
+          vidEl.remove();
         }
-      }
-      // hide the background image layer
-      imgEl.style.backgroundImage = image.posterSrc ? `url('${image.posterSrc}')` : '';
-      if (this.cfg.videos.playbackMode !== 'hls') {
-        this._startVideoPlayback(vidEl);
+      } else {
+        if (!vidEl) {
+          vidEl = document.createElement('video');
+          vidEl.className = 'immich-tile-video';
+          vidEl.muted = !!this.cfg.videos.muted;
+          vidEl.loop = !!this.cfg.videos.loop;
+          vidEl.playsInline = true;
+          vidEl.autoplay = false;
+          vidEl.preload = String(this.cfg.videos.preload || 'metadata');
+          const videoElement = vidEl;
+          const releaseVideo = () => {
+            const wasActive = this._activeVideos.delete(videoElement);
+            if (wasActive && this.cfg.videos.playbackMode === 'hls') {
+              this._disposeHlsPlayer(videoElement);
+              this._startNextHlsVideo();
+            }
+          };
+          vidEl.addEventListener('ended', releaseVideo);
+          vidEl.addEventListener('pause', releaseVideo);
+          vidEl.addEventListener('error', () => {
+            const wasActive = this._activeVideos.delete(videoElement);
+            videoElement.style.display = 'none';
+            const mediaError = videoElement.error;
+            const detail = mediaError
+              ? `MediaError ${mediaError.code}${mediaError.message ? `: ${mediaError.message}` : ''}`
+              : 'unknown MediaError';
+            this.log('video playback failed:', videoElement.currentSrc || videoElement.src, detail);
+            if (this.cfg.videos.playbackMode === 'hls') {
+              if (this._pendingHlsVideos) this._pendingHlsVideos.delete(videoElement);
+              this._disposeHlsPlayer(videoElement);
+              if (wasActive) this._startNextHlsVideo();
+            }
+          });
+          const media = tile.querySelector('.immich-tile-media') || tile;
+          media.appendChild(vidEl);
+        }
+        if (image.posterSrc) vidEl.poster = image.posterSrc;
+        else vidEl.removeAttribute('poster');
+        const hlsState = this._hlsPlayers && this._hlsPlayers.get(vidEl);
+        const pendingHlsImage = this._pendingHlsVideos && this._pendingHlsVideos.get(vidEl);
+        const currentSource = hlsState
+          ? hlsState.source
+          : pendingHlsImage
+            ? pendingHlsImage.src
+            : vidEl.getAttribute('src');
+        if (currentSource !== image.src) {
+          if (this._pendingHlsVideos) this._pendingHlsVideos.delete(vidEl);
+          this._activeVideos.delete(vidEl);
+          this._disposeHlsPlayer(vidEl);
+          if (!vidEl.paused) vidEl.pause();
+          vidEl.style.display = '';
+          if (this.cfg.videos.playbackMode === 'hls') {
+            if (vidEl.hasAttribute && vidEl.hasAttribute('src')) {
+              vidEl.removeAttribute('src');
+              vidEl.load();
+            }
+            this._queueHlsVideo(vidEl, image);
+          } else {
+            vidEl.src = image.src;
+          }
+        }
+        if (this.cfg.videos.playbackMode !== 'hls') {
+          this._startVideoPlayback(vidEl);
+        }
       }
     } else {
       // Image mode: set background-image and remove any video

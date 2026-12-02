@@ -19,6 +19,7 @@ function loadModuleDefinition(options = {}) {
         definition = config;
       }
     },
+    Math: options.Math || Math,
     document: options.document || {},
     setTimeout: options.setTimeout || setTimeout,
     ...(options.Image ? { Image: options.Image } : {}),
@@ -369,10 +370,11 @@ test('enforces the video concurrency limit and does not reload an unchanged URL'
     posterSrc: '/poster/two'
   });
 
+  assert.equal(createdVideos.length, 1);
   assert.equal(createdVideos[0].autoplay, false);
-  assert.equal(createdVideos[1].autoplay, false);
   assert.equal(createdVideos[0].playCalls, 1);
-  assert.equal(createdVideos[1].playCalls, 0);
+  assert.equal(secondTile.video, null);
+  assert.equal(secondTile.image.style.backgroundImage, "url('/poster/two')");
   assert.equal(slideshow._activeVideos.size, 1);
 
   definition._applyTileContent.call(slideshow, firstTile, {
@@ -465,6 +467,7 @@ test('upgrades a pending video poster into the video pool without duplicating it
     _imagePool: [photo, poster],
     _videoPool: [],
     _nextImageIndex: 1,
+    _addToPool: definition._addToPool,
     log() {},
     _setAlbumLabel() {},
     _setDebugText() {},
@@ -479,6 +482,66 @@ test('upgrades a pending video poster into the video pool without duplicating it
   assert.deepEqual(slideshow._imagePool, [photo]);
   assert.deepEqual(slideshow._videoPool, [video]);
   assert.equal(slideshow._nextImageIndex, 0);
+});
+
+test('fitted mosaic aspect matching preserves every photo in a rotation pass', () => {
+  const definition = loadModuleDefinition();
+  const photos = [
+    { id: 'wide', w: 4, h: 2 },
+    { id: 'portrait', w: 1, h: 2 },
+    { id: 'near-square', w: 4, h: 5 },
+    { id: 'square', w: 1, h: 1 }
+  ];
+  const slideshow = {
+    _fitPlan: {},
+    _imagePool: photos.slice(),
+    _videoPool: [],
+    _nextImageIndex: 0,
+    _nextVideoIndex: 0,
+    _sizeCache: new Map(),
+    cfg: { videos: { enabled: false } },
+    _selectMediaKind: () => 'image',
+    _nextImage: definition._nextImage,
+    _ratioCost: definition._ratioCost,
+    _mediaRatio: definition._mediaRatio
+  };
+
+  const shown = photos.map(() =>
+    definition._nextImageForTile.call(slideshow, { dataset: { slotAspect: '1' } })
+  );
+
+  assert.equal(new Set(shown.map((photo) => photo.id)).size, photos.length);
+  assert.deepEqual(new Set(shown.map((photo) => photo.id)), new Set(photos.map((photo) => photo.id)));
+});
+
+test('shuffled appended pages enter the unseen part of the image pool', () => {
+  const deterministicMath = Object.create(Math);
+  deterministicMath.random = () => 0;
+  const definition = loadModuleDefinition({ Math: deterministicMath });
+  const first = { kind: 'image', assetId: 'first', src: '/first' };
+  const second = { kind: 'image', assetId: 'second', src: '/second' };
+  const third = { kind: 'image', assetId: 'third', src: '/third' };
+  const fourth = { kind: 'image', assetId: 'fourth', src: '/fourth' };
+  const slideshow = {
+    images: [first, second],
+    _imagePool: [first, second],
+    _videoPool: [],
+    _nextImageIndex: 1,
+    _nextVideoIndex: 0,
+    _addToPool: definition._addToPool,
+    log() {},
+    _setAlbumLabel() {},
+    _setDebugText() {},
+    _shouldAcceptAlbumPickerMedia: () => true
+  };
+
+  definition.socketNotificationReceived.call(slideshow, 'IMMICH_TILES_APPEND', {
+    images: [third, fourth],
+    shuffle: true
+  });
+
+  assert.deepEqual(slideshow.images, [first, second, third, fourth]);
+  assert.deepEqual(slideshow._imagePool, [first, fourth, second, third]);
 });
 
 test('loads hls.js and manages realtime HLS playback sessions', () => {

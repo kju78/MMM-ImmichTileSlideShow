@@ -516,3 +516,68 @@ test('shows initial album photos while deferring videos until their cache is rea
   assert.equal(notifications[1].notification, 'IMMICH_TILES_APPEND');
   assert.deepEqual(notifications[1].payload.images.map((tile) => tile.kind), ['video']);
 });
+
+test('marks appended random-sort album pages for insertion into the unseen pool', async (t) => {
+  const keys = [
+    'init',
+    'getAlbumAssetsForAlbumIds',
+    'getImageLink',
+    'getVideoLink',
+    'previewCache',
+    'videoCache',
+    'debugOn'
+  ];
+  const originals = Object.fromEntries(keys.map((key) => [key, immichApi[key]]));
+  t.after(() => {
+    for (const key of keys) immichApi[key] = originals[key];
+  });
+
+  const assets = [
+    { id: 'asset-1', type: 'IMAGE', originalFileName: 'one.jpg' },
+    { id: 'asset-2', type: 'IMAGE', originalFileName: 'two.jpg' }
+  ];
+  immichApi.init = async () => {};
+  immichApi.getAlbumAssetsForAlbumIds = async (_albumIds, { onPage }) => {
+    onPage([assets[0]]);
+    onPage([assets[1]]);
+    return assets;
+  };
+  immichApi.getImageLink = (id) => `/preview/${id}`;
+  immichApi.getVideoLink = (id) => `/video/${id}`;
+  immichApi.previewCache = null;
+  immichApi.videoCache = null;
+
+  const notifications = [];
+  const context = {
+    config: {
+      immich: [{
+        url: 'http://immich',
+        apiKey: 'test-key',
+        source: 'album',
+        albumIds: ['album-1', 'album-2'],
+        albumNames: [],
+        sort: 'random',
+        sortDesc: false
+      }],
+      activeImmich: 0,
+      cache: { enabled: false },
+      videos: { enabled: false },
+      imageExtensions: ['jpg'],
+      videoExtensions: [],
+      debug: false
+    },
+    expressApp: {},
+    sendSocketNotification(notification, payload) {
+      notifications.push({ notification, payload });
+    }
+  };
+
+  await nodeHelper._loadFromImmich(context);
+
+  assert.deepEqual(notifications.map((item) => item.notification), [
+    'IMMICH_TILES_DATA',
+    'IMMICH_TILES_APPEND'
+  ]);
+  assert.equal(notifications[0].payload.shuffle, undefined);
+  assert.equal(notifications[1].payload.shuffle, true);
+});

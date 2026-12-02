@@ -590,9 +590,10 @@ async function _startAlbumRotation(context, requestId) {
   return true;
 }
 
-function _sendTiles(context, notification, images, albumName, requestId) {
+function _sendTiles(context, notification, images, albumName, requestId, shuffle = false) {
   const payload = { images, albumName };
   if (requestId != null) payload.requestId = requestId;
+  if (shuffle) payload.shuffle = true;
   context.sendSocketNotification(notification, payload);
 }
 
@@ -766,7 +767,8 @@ async function _loadFromImmichImpl(context, options) {
           firstBatch ? 'IMMICH_TILES_DATA' : 'IMMICH_TILES_APPEND',
           tiles,
           albumName,
-          options.requestId
+          options.requestId,
+          !firstBatch && sortMode === 'random'
         );
       };
 
