@@ -14,7 +14,7 @@ const path = require("path");
 const fs = require("fs");
 
 const LOG_PREFIX = "MMM-ImmichTileSlideShow :: helper :: ";
-const ROTATION_RETRY_MS = 5 * 60 * 1000;
+const IMMICH_RETRY_MS = 5 * 60 * 1000;
 const MANUAL_ALBUM_RESUME_DELAY_MS = 60 * 60 * 1000;
 
 function dlog(ctx, ...args) {
@@ -48,6 +48,7 @@ module.exports = NodeHelper.create({
     this._albumRotationTimer = null;
     this._albumRotationState = null;
     this._albumRotationGeneration = 0;
+    this._initialLoadRetryTimer = null;
     this._manualAlbumResumeTimer = null;
     this._manualAlbumResumeGeneration = 0;
     Log.info(LOG_PREFIX + "started");
@@ -62,6 +63,7 @@ module.exports = NodeHelper.create({
   },
 
   stop() {
+    _cancelInitialLoadRetry(this);
     _stopAlbumRotation(this);
   },
 
@@ -77,18 +79,21 @@ module.exports = NodeHelper.create({
       });
     }
     if (notification === "IMMICH_TILES_SELECT_ALBUM") {
+      _cancelInitialLoadRetry(this);
       return _selectAlbum(this, payload).catch((error) => {
         _sendAlbumPickerError(this, payload, error);
       });
     }
     if (notification === "IMMICH_TILES_RESUME_ALBUM_ROTATION") {
+      _cancelInitialLoadRetry(this);
       return _resumeAlbumRotation(this, payload).catch((error) => {
         _sendAlbumPickerError(this, payload, error);
       });
     }
     if (notification === "IMMICH_TILES_REGISTER") {
-     _stopAlbumRotation(this);
-     // The frontend sends an already-normalized v2 config (configSchema.js),
+      _cancelInitialLoadRetry(this);
+      _stopAlbumRotation(this);
+      // The frontend sends an already-normalized v2 config (configSchema.js),
      // so no defaulting or legacy handling is needed here.
       this.config = payload && payload.config ? payload.config : {};
       Log.info(LOG_PREFIX + "register received");
@@ -102,43 +107,16 @@ module.exports = NodeHelper.create({
         albumIds: immichCfg.albumIds,
         size: immichCfg.size
       });
-      if (activeImmich(this.config)) {
-        const rotation = this.config.albumRotation || {};
-        const load = rotation.enabled && immichCfg.source === 'album'
-          ? _startAlbumRotation(this)
-          : immichCfg.source === 'album'
-            ? _loadFromImmichImpl(this, {
-                waitForCache: false,
-                deferVideoTilesUntilCached: true
-              })
-            : _loadFromImmichImpl(this);
-        load.catch((e) => {
-          Log.error(LOG_PREFIX + 'Immich load failed: ' + e.message);
-          if (rotation.enabled && immichCfg.source === 'album') {
-            const hasFallbackAlbum = (immichCfg.albumNames || []).length || (immichCfg.albumIds || []).length;
-            if (hasFallbackAlbum) {
-              _loadFromImmichImpl(this).catch((fallbackError) => {
-                Log.error(LOG_PREFIX + 'Immich fallback load failed: ' + fallbackError.message);
-                this._sendInitialImages();
-              });
-            } else {
-              this._sendInitialImages();
-            }
-          } else {
-            this._sendInitialImages();
-          }
-        });
-      } else {
-        this._sendInitialImages();
-      }
+      if (activeImmich(this.config)) return _loadConfiguredImmich(this);
+
+      this._sendInitialImages();
       return;
     }
-    // No periodic refresh path; refresh occurs on module restart or config changes
+    // Failed initial loads retry every five minutes; successful loads are not periodically refreshed.
   },
 
   /**
-   * Send a starting set of images. If Immich config is present, this is
-   * where Immich fetch would be initiated. For now, send placeholders.
+   * Send placeholders while an Immich load is unavailable or not configured.
    */
   _sendInitialImages() {
     /** @type {TileImage[]} */
@@ -158,6 +136,61 @@ module.exports = NodeHelper.create({
 });
 
 // ------- Immich integration helpers -------
+
+async function _loadConfiguredImmich(context) {
+  const immichCfg = activeImmich(context.config);
+  if (!immichCfg) {
+    context._sendInitialImages();
+    return;
+  }
+
+  const rotation = context.config.albumRotation || {};
+  const load = rotation.enabled && immichCfg.source === 'album'
+    ? _startAlbumRotation(context)
+    : immichCfg.source === 'album'
+      ? _loadFromImmichImpl(context, {
+          waitForCache: false,
+          deferVideoTilesUntilCached: true
+        })
+      : _loadFromImmichImpl(context);
+
+  try {
+    await load;
+    _cancelInitialLoadRetry(context);
+  } catch (error) {
+    Log.error(LOG_PREFIX + 'Immich load failed: ' + error.message);
+    if (rotation.enabled && immichCfg.source === 'album') {
+      const hasFallbackAlbum = (immichCfg.albumNames || []).length || (immichCfg.albumIds || []).length;
+      if (hasFallbackAlbum) {
+        try {
+          await _loadFromImmichImpl(context);
+          _cancelInitialLoadRetry(context);
+          return;
+        } catch (fallbackError) {
+          Log.error(LOG_PREFIX + 'Immich fallback load failed: ' + fallbackError.message);
+        }
+      }
+    }
+
+    context._sendInitialImages();
+    _scheduleInitialLoadRetry(context);
+  }
+}
+
+function _cancelInitialLoadRetry(context) {
+  if (context._initialLoadRetryTimer) clearTimeout(context._initialLoadRetryTimer);
+  context._initialLoadRetryTimer = null;
+}
+
+function _scheduleInitialLoadRetry(context) {
+  if (context._initialLoadRetryTimer || !activeImmich(context.config)) return;
+
+  Log.warn(LOG_PREFIX + 'Keeping placeholders; retrying the initial Immich load in five minutes.');
+  context._initialLoadRetryTimer = setTimeout(() => {
+    context._initialLoadRetryTimer = null;
+    return _loadConfiguredImmich(context);
+  }, IMMICH_RETRY_MS);
+}
 
 /**
  * Return the active Immich server entry from a normalized v2 config,
@@ -434,7 +467,7 @@ function _delayUntilNextHour() {
 
 function _rotationDelay(state, retry = false) {
   if (state.alignToHour) return _delayUntilNextHour();
-  return retry ? ROTATION_RETRY_MS : state.intervalMs;
+  return retry ? IMMICH_RETRY_MS : state.intervalMs;
 }
 
 async function _prepareNextAlbum(context) {

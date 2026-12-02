@@ -259,7 +259,10 @@ If both album selectors are empty, rotation uses the album names and IDs from
 `immich.album`. Each module start chooses a random matching album, then rotation
 advances through the selected candidates. If names or patterns are configured,
 `immich.album` is not used for normal selection; it is only a fallback after a
-rotation startup error. Rotation only accepts `source: "album"`.
+rotation startup error. Rotation only accepts `source: "album"`. If an initial
+Immich load fails, the module keeps showing placeholders and retries that load
+every five minutes until it succeeds. Successful loads are not periodically
+refreshed.
 
 The active and next albums are protected from eviction while the next album is
 being prepared. When the configured size limit prevents storing a preview, that
@@ -442,6 +445,7 @@ config: {
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
+| Placeholder tiles remain after startup | Immich was unavailable during the initial load | The module retries every five minutes. Check the helper logs; a successful retry replaces the placeholders. |
 | Red error box listing options | v1 config detected | Follow [Migrating from v1](#migrating-from-v1); each listed option names its v2 replacement. |
 | Blank screen | `fullscreen_below` hidden by another module | Restart MagicMirror; ensure no module hides that region. For inline rendering set `fullscreen: false` and add a `position`. |
 | "Loaded 0 image(s)" | Empty album, wrong `source`, or a name mismatch | Album names are case-sensitive — the log prints all available albums. Try `source: "memory"` to confirm connectivity. |

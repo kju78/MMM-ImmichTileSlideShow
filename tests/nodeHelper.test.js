@@ -37,6 +37,108 @@ test('chooses a random starting album index within the candidate list', (t) => {
   assert.equal(nodeHelper._randomAlbumIndex(0), 0);
 });
 
+test('retries an initial Immich load every five minutes until it succeeds', async (t) => {
+  const keys = [
+    'init',
+    'getAlbumNameToIdMap',
+    'getAlbumAssetsForAlbumIds',
+    'getImageLink',
+    'getVideoLink',
+    'previewCache',
+    'videoCache'
+  ];
+  const originals = Object.fromEntries(keys.map((key) => [key, immichApi[key]]));
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  t.after(() => {
+    for (const key of keys) immichApi[key] = originals[key];
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  });
+
+  let initCalls = 0;
+  immichApi.init = async () => {
+    initCalls += 1;
+    if (initCalls === 1) throw new Error('Immich is unavailable');
+  };
+  immichApi.getAlbumNameToIdMap = async () => new Map([['Album', 'album-1']]);
+  immichApi.getAlbumAssetsForAlbumIds = async (_albumIds, { onPage }) => {
+    const assets = [{
+      id: 'asset-1',
+      type: 'IMAGE',
+      originalFileName: 'photo.jpg',
+      updatedAt: 'version-1'
+    }];
+    onPage(assets);
+    return assets;
+  };
+  immichApi.getImageLink = (id) => `/preview/${id}`;
+  immichApi.getVideoLink = (id) => `/video/${id}`;
+  immichApi.previewCache = null;
+  immichApi.videoCache = null;
+
+  const timers = [];
+  global.setTimeout = (callback, delay) => {
+    const timer = { callback, delay };
+    timers.push(timer);
+    return timer;
+  };
+  global.clearTimeout = () => {};
+
+  const notifications = [];
+  const context = {
+    name: 'MMM-ImmichTileSlideShow',
+    expressApp: {},
+    _sendInitialImages() {
+      this.sendSocketNotification('IMMICH_TILES_DATA', {
+        images: [{ src: '/MMM-ImmichTileSlideShow/placeholder.svg' }]
+      });
+    },
+    sendSocketNotification(notification, payload) {
+      notifications.push({ notification, payload });
+    }
+  };
+  const config = {
+    immich: [{
+      url: 'http://immich',
+      apiKey: 'test-key',
+      source: 'album',
+      albumIds: [],
+      albumNames: [],
+      sort: 'none',
+      sortDesc: false
+    }],
+    activeImmich: 0,
+    albumRotation: {
+      enabled: true,
+      intervalMinutes: 60,
+      alignToHour: true,
+      albums: ['Album'],
+      patterns: []
+    },
+    cache: { enabled: false },
+    videos: { enabled: true },
+    imageExtensions: ['jpg'],
+    videoExtensions: ['mp4'],
+    performance: {},
+    debug: false
+  };
+
+  await nodeHelper.socketNotificationReceived.call(context, 'IMMICH_TILES_REGISTER', { config });
+
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].payload.images[0].src, '/MMM-ImmichTileSlideShow/placeholder.svg');
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 5 * 60 * 1000);
+
+  await timers[0].callback();
+
+  assert.equal(initCalls, 2);
+  assert.equal(notifications.length, 2);
+  assert.equal(notifications[1].payload.images[0].src, '/preview/asset-1');
+  assert.equal(context._initialLoadRetryTimer, null);
+});
+
 test('lists all Immich albums alphabetically for the picker', async (t) => {
   const keys = ['init', 'getAlbumNameToIdMap', 'debugOn'];
   const originals = Object.fromEntries(keys.map((key) => [key, immichApi[key]]));
